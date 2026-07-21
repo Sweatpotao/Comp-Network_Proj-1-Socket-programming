@@ -16,6 +16,7 @@ from common.protocol import send_framed, recv_framed
 from common.fileops import send_file, receive_file
 
 STORAGE_DIR = "storage"
+LOG_FILE = os.path.join("docs", "server.log")
 
 
 def log_session(addr, command, elapsed, size_bytes=0):
@@ -23,9 +24,9 @@ def log_session(addr, command, elapsed, size_bytes=0):
     line = (f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {addr[0]} | {command} "
             f"| {elapsed:.3f}s | {speed_kbps:.1f} KB/s")
     print(line)
-    # TODO (Nguoi A, phoi hop Nguoi C): ghi them ra file log that su
-    # (vd docs/server.log), khong chi in ra man hinh - R1.4 yeu cau
-    # log ben ngoai console de nop kem bao cao.
+    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
 
 
 def handle_list(conn):
@@ -56,11 +57,8 @@ def handle_download(conn, filename):
         send_framed(conn, b"ERROR:NOT_FOUND")
         return
     send_framed(conn, b"OK")
-    send_file(conn, filepath)  # cho toi khi Nguoi B xong fileops.py
-    # TODO (Nguoi A + Nguoi C): client.py dang cho server gui kem
-    # checksum SAU khi file da gui xong de doi chieu (R1.3) - hien
-    # server CHUA gui, hai ben dang lech nhau o buoc nay, can thong
-    # nhat lai (xem ghi chu tuong tu trong client.py).
+    checksum = send_file(conn, filepath)  # cho toi khi Nguoi B xong fileops.py
+    send_framed(conn, checksum.encode("utf-8"))
 
 
 def handle_client(conn, addr):

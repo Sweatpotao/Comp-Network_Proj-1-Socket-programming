@@ -5,3 +5,4 @@ storage/*
 !storage/.gitkeep
 downloads/*
 !downloads/.gitkeep
+docs/server.log
