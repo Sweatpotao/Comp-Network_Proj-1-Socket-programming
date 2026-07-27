@@ -43,17 +43,24 @@ def send_file(sock, filepath: str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
 
     Tra ve checksum SHA-256 (hex string) cua toan bo file da gui.
 
-    TODO (Nguoi B) - cac buoc can lam, tuong tu compute_checksum() o tren
-    nhung vua gui vua tinh checksum:
-    1. Mo file o che do doc nhi phan ("rb").
-    2. Vong lap: doc chunk_size byte mot lan bang f.read(chunk_size),
-       gui bang send_framed(sock, chunk), cap nhat sha256 voi tung chunk.
-    3. Khi doc duoc chunk rong (b"") -> het file. Gui them 1 goi rong
-       (send_framed(sock, b"")) de bao hieu ket thuc cho ben nhan biet
-       dung luc dung vong lap nhan (xem receive_file() ben duoi).
-    4. Return sha.hexdigest().
+    Cach lam (giong compute_checksum nhung vua gui vua bam):
+    1. Mo file "rb" (nhi phan).
+    2. Lap: doc chunk_size byte (f.read) -> gui send_framed(chunk) ->
+       cap nhat sha256. KHONG doc ca file 1 luc (R1.2).
+    3. Khi f.read tra ve b"" (het file): gui them 1 goi RONG
+       (send_framed(sock, b"")) de bao "het file" cho receive_file().
+    4. Tra ve sha.hexdigest() (R1.3).
     """
-    raise NotImplementedError("Nguoi B trien khai - xem TODO trong docstring")
+    sha = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)   # doc tung khuc, khong load het vao RAM
+            if not chunk:                # b"" -> het file
+                break
+            send_framed(sock, chunk)     # gui 1 khung cho khuc nay
+            sha.update(chunk)            # vua gui vua bam checksum
+    send_framed(sock, b"")               # goi rong = dau hieu het file
+    return sha.hexdigest()
 
 
 def receive_file(sock, filepath: str) -> str:
@@ -61,16 +68,23 @@ def receive_file(sock, filepath: str) -> str:
 
     Tra ve checksum SHA-256 (hex string) cua toan bo file da nhan.
 
-    TODO (Nguoi B):
-    1. Mo file o che do ghi nhi phan ("wb").
-    2. Vong lap: goi recv_framed(sock) de lay 1 chunk.
-       - Neu chunk rong (b"") -> het file (dung hieu voi buoc 3 cua
-         send_file() o tren), dung vong lap.
-       - Nguoc lai: ghi chunk vao file (f.write(chunk)), cap nhat sha256.
-    3. Return sha.hexdigest().
+    Cach lam:
+    1. Mo file "wb" (ghi nhi phan).
+    2. Lap: recv_framed(sock) lay 1 khuc.
+       - Neu la b"" (goi rong) -> het file (khop buoc 3 cua send_file),
+         dung vong lap.
+       - Nguoc lai: f.write(chunk) + cap nhat sha256.
+    3. Tra ve sha.hexdigest() (R1.3).
 
-    Luu y: neu ket noi bi dut giua chung, recv_framed() se raise
-    ConnectionError - ham nay KHONG can tu bat loi do, de loi truyen
-    len cho noi goi (server.py/client.py) xu ly theo R1.5.
+    Luu y: neu ket noi dut giua chung, recv_framed() raise ConnectionError -
+    ham nay KHONG bat loi do, de noi goi (server.py/client.py) xu ly (R1.5).
     """
-    raise NotImplementedError("Nguoi B trien khai - xem TODO trong docstring")
+    sha = hashlib.sha256()
+    with open(filepath, "wb") as f:
+        while True:
+            chunk = recv_framed(sock)    # lay 1 khung
+            if chunk == b"":             # goi rong -> het file
+                break
+            f.write(chunk)               # ghi thang xuong dia
+            sha.update(chunk)            # vua ghi vua bam checksum
+    return sha.hexdigest()

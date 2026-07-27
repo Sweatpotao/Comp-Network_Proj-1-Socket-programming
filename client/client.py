@@ -39,14 +39,12 @@ def cmd_download(sock, filename):
         return
     local_path = os.path.join("downloads", filename)
     os.makedirs("downloads", exist_ok=True)
-    received_checksum = receive_file(sock, local_path)  # cho Nguoi B
-    # TODO (Nguoi C, phoi hop Nguoi A ben server.py): hien server CHUA
-    # gui checksum goc sau khi truyen file xong (xem TODO trong
-    # handle_download() o server.py) nen khong co gi de doi chieu voi
-    # received_checksum o day. Ca nhom can thong nhat: server gui them
-    # 1 send_framed(checksum) ngay sau send_file(), roi client doc va
-    # so sanh o day - dung mo hinh giong cmd_upload() ben tren (R1.3).
-    print(f"Download xong: {local_path} (checksum cuc bo: {received_checksum[:12]}...)")
+    local_checksum = receive_file(sock, local_path)       # nhan file + tu bam checksum
+    server_checksum = recv_framed(sock).decode("utf-8")   # nhan checksum goc tu server
+    if local_checksum == server_checksum:
+        print(f"Download xong: {local_path} (checksum khop).")
+    else:
+        print("CANH BAO: checksum KHONG khop giua server va client!")
 
 
 def main():

@@ -32,6 +32,7 @@ def log_session(addr, command, elapsed, size_bytes=0):
 def handle_list(conn):
     files = os.listdir(STORAGE_DIR)
     send_framed(conn, "\n".join(files).encode("utf-8"))
+    return 0  # LIST khong truyen file -> 0 byte (cho log toc do R1.4)
 
 
 def safe_join(filename: str) -> str:
@@ -47,18 +48,20 @@ def safe_join(filename: str) -> str:
 
 def handle_upload(conn, filename):
     filepath = safe_join(filename)
-    checksum = receive_file(conn, filepath)  # cho toi khi Nguoi B xong fileops.py
+    checksum = receive_file(conn, filepath)
     send_framed(conn, checksum.encode("utf-8"))
+    return os.path.getsize(filepath)  # so byte da nhan (cho log toc do R1.4)
 
 
 def handle_download(conn, filename):
     filepath = safe_join(filename)
     if not os.path.isfile(filepath):
         send_framed(conn, b"ERROR:NOT_FOUND")
-        return
+        return 0
     send_framed(conn, b"OK")
-    checksum = send_file(conn, filepath)  # cho toi khi Nguoi B xong fileops.py
+    checksum = send_file(conn, filepath)
     send_framed(conn, checksum.encode("utf-8"))
+    return os.path.getsize(filepath)  # so byte da gui (cho log toc do R1.4)
 
 
 def handle_client(conn, addr):
@@ -71,13 +74,14 @@ def handle_client(conn, addr):
             parts = command.split(maxsplit=1)
             cmd = parts[0] if parts else ""
 
+            size = 0
             try:
                 if cmd == "LIST":
-                    handle_list(conn)
+                    size = handle_list(conn)
                 elif cmd == "UPLOAD" and len(parts) > 1:
-                    handle_upload(conn, parts[1])
+                    size = handle_upload(conn, parts[1])
                 elif cmd == "DOWNLOAD" and len(parts) > 1:
-                    handle_download(conn, parts[1])
+                    size = handle_download(conn, parts[1])
                 elif cmd in ("UPLOAD", "DOWNLOAD"):
                     # Co lenh nhung THIEU ten file (R1.1: bao loi khi thieu tham so)
                     send_framed(conn, b"ERROR:MISSING_ARG")
@@ -87,7 +91,7 @@ def handle_client(conn, addr):
                 # safe_join tu choi ten file rong/khong hop le (R1.5)
                 send_framed(conn, b"ERROR:BAD_NAME")
 
-            log_session(addr, command, time.time() - start)
+            log_session(addr, command, time.time() - start, size)  # co so byte -> tinh KB/s
     except ConnectionError:
         # Client dong ket noi giua chung (R1.5) - khong de exception
         # nay lam sap ca chuong trinh server, chi dong ket noi nay va
