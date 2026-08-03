@@ -2,7 +2,7 @@
 Test framing bang socket.socketpair() - khong can server/client that.
 
 Chay:
-    python -m unittest tests.test_protocol -v
+    python -m unittest tests.test_1 -v
 (chay tu thu muc goc cua project)
 """
 import socket

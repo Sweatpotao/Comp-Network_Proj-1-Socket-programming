@@ -1,109 +1,228 @@
 """
-Server file transfer - Giai doan 1 (don luong, TCP, 1 client/luc).
-Nguoi phu trach: Nguoi A (Tuan 1).
+server/server.py - Server truyen file: GD1 co ban -> GD2 da client + giao thuc LOP (proto2).
 
-Quan trong (R1.1): vong lap accept() phai QUAY LAI cho client tiep
-theo sau khi 1 client ngat ket noi - khong duoc chi accept() mot lan
-roi thoi (day la loi thuc su gap trong code mau ban dau, xem lai
-phan trao doi truoc trong hoi thoai).
+KE THUA GD1: dung lai read_exact (qua proto2.recv_frame), y tuong chunk +
+checksum, mo hinh accept loop. MO RONG:
+  - R2.1: thread-per-client, Lock cho state chung, Semaphore gioi han so client,
+          giai phong tai nguyen khi client ngat.
+  - R2.3: moi user co thu muc rieng storage/<username>/, chan truy cap cheo.
+  - R2.4: nhan/gui chunk theo offset (nen tang cho resume).
+  - R2.7: vuot MAX_CLIENTS -> tra ERROR SERVER_FULL; trung ten file -> ERROR.
+
+Nguoi phu trach: Nguoi A. Giao thuc: docs/PROTOCOL.md.
 """
 import argparse
 import os
 import socket
+import threading
 import time
 
-from common.protocol import send_framed, recv_framed
-from common.fileops import send_file, receive_file
+from common import proto2 as p
+from common.throttle import Throttle
 
-STORAGE_DIR = "storage"
+STORAGE_ROOT = "storage"
 LOG_FILE = os.path.join("docs", "server.log")
+CHUNK_SIZE = 65536
+MAX_CLIENTS = 10  # R2.7: gioi han so client dong thoi
+RATE_LIMIT = 0    # R2.6: gioi han toc do gui download (byte/giay), 0 = khong gioi han
+
+_client_slots = threading.Semaphore(MAX_CLIENTS)
+_state_lock = threading.Lock()   # bao ve _next_user_id + _file_locks (R2.1)
+_log_lock = threading.Lock()     # bao ve ghi file log
+_next_user_id = 1
+_file_locks = {}                 # filepath -> Lock (chan 2 luong ghi cung 1 file)
 
 
-def log_session(addr, command, elapsed, size_bytes=0):
-    speed_kbps = (size_bytes / elapsed / 1024) if elapsed > 0 and size_bytes else 0
-    line = (f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {addr[0]} | {command} "
-            f"| {elapsed:.3f}s | {speed_kbps:.1f} KB/s")
+def _log(line):
     print(line)
-    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    with _log_lock:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
 
-def handle_list(conn):
-    files = os.listdir(STORAGE_DIR)
-    send_framed(conn, "\n".join(files).encode("utf-8"))
-    return 0  # LIST khong truyen file -> 0 byte (cho log toc do R1.4)
+def _get_file_lock(path):
+    with _state_lock:
+        lk = _file_locks.get(path)
+        if lk is None:
+            lk = threading.Lock()
+            _file_locks[path] = lk
+        return lk
 
 
-def safe_join(filename: str) -> str:
-    # Chan path traversal (../../) bang os.path.basename, roi kiem tra
-    # ten khong rong / khong phai "." hoac ".." (R1.5: ten file rong/
-    # khong hop le duoc xu ly gon gang). Neu khong hop le -> ValueError,
-    # noi goi bat lai va tra ve ERROR:BAD_NAME cho client.
+def _user_dir(username):
+    d = os.path.join(STORAGE_ROOT, username)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _safe_path(username, filename):
+    """Chan path traversal + ghep TRONG thu muc rieng cua user (R2.3)."""
     name = os.path.basename((filename or "").strip())
     if not name or name in (".", ".."):
-        raise ValueError("Ten file khong hop le")
-    return os.path.join(STORAGE_DIR, name)
+        raise ValueError("ten file khong hop le")
+    return os.path.join(_user_dir(username), name)
 
 
-def handle_upload(conn, filename):
-    filepath = safe_join(filename)
-    checksum = receive_file(conn, filepath)
-    send_framed(conn, checksum.encode("utf-8"))
-    return os.path.getsize(filepath)  # so byte da nhan (cho log toc do R1.4)
+def _send(conn, opcode, uid, payload=b""):
+    conn.sendall(p.pack_frame(opcode, uid, payload))
 
 
-def handle_download(conn, filename):
-    filepath = safe_join(filename)
-    if not os.path.isfile(filepath):
-        send_framed(conn, b"ERROR:NOT_FOUND")
+def _err(conn, uid, code, msg=""):
+    _send(conn, p.ERROR, uid, p.enc_error(code, msg))
+
+
+# --------------------------- Xu ly tung opcode ---------------------------
+
+def handle_login(conn, payload):
+    global _next_user_id
+    username = p.dec_login(payload).strip()
+    if not username:
+        _err(conn, 0, p.ERR_BAD_NAME, "username rong")
+        return None
+    with _state_lock:
+        uid = _next_user_id
+        _next_user_id += 1
+    _user_dir(username)  # tao storage/<username>/
+    _send(conn, p.ACK, uid, p.enc_ack(p.LOGIN, uid))  # next_offset = user_id cap phat
+    return username, uid
+
+
+def handle_file_list(conn, uid, username):
+    d = _user_dir(username)
+    items = [(n, os.path.getsize(os.path.join(d, n)))
+             for n in os.listdir(d)
+             if os.path.isfile(os.path.join(d, n)) and not n.endswith(".part")]
+    _send(conn, p.FILE_LIST_RESP, uid, p.enc_file_list_resp(items))
+    return 0
+
+
+def handle_upload(conn, uid, username, payload):
+    name, total_size, _off = p.dec_file_upload(payload)
+    final = _safe_path(username, name)
+    part = final + ".part"
+    lk = _get_file_lock(final)
+    with lk:  # serialize ghi cung 1 file (R2.3: khong hong du lieu)
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        # Trung ten: file hoan chinh da co va client bat dau moi -> tu choi (R2.7)
+        if have == 0 and os.path.exists(final):
+            _err(conn, uid, p.ERR_FILE_EXISTS, "file da ton tai")
+            return 0
+        _send(conn, p.ACK, uid, p.enc_ack(p.FILE_UPLOAD, have))  # bao offset da co (R2.4)
+        received = have
+        mode = "r+b" if os.path.exists(part) else "wb"
+        with open(part, mode) as f:
+            while received < total_size:
+                op, _u, pl = p.recv_frame(conn)
+                if op != p.FILE_CHUNK:
+                    _err(conn, uid, p.ERR_BAD_NAME, "mong doi FILE_CHUNK")
+                    return received - have
+                offset, data = p.dec_file_chunk(pl)
+                f.seek(offset)          # offset di kem moi chunk -> ghi dung vi tri
+                f.write(data)
+                received = max(received, offset + len(data))
+        os.replace(part, final)  # du byte -> doi ten thanh file that (chot resume)
+    _send(conn, p.ACK, uid, p.enc_ack(p.FILE_CHUNK, total_size))  # next_offset==total => xong
+    return total_size - have
+
+
+def handle_download(conn, uid, username, payload):
+    name, offset = p.dec_file_download(payload)
+    fp = _safe_path(username, name)
+    if not os.path.isfile(fp):
+        _err(conn, uid, p.ERR_NOT_FOUND, "khong thay file")
         return 0
-    send_framed(conn, b"OK")
-    checksum = send_file(conn, filepath)
-    send_framed(conn, checksum.encode("utf-8"))
-    return os.path.getsize(filepath)  # so byte da gui (cho log toc do R1.4)
+    total = os.path.getsize(fp)
+    _send(conn, p.ACK, uid, p.enc_ack(p.FILE_DOWNLOAD, total))  # bao tong kich thuoc truoc
+    sent = 0
+    th = Throttle(RATE_LIMIT)        # R2.6: gioi han toc do gui phia server
+    with open(fp, "rb") as f:
+        f.seek(offset)               # resume: bat dau tu offset client yeu cau
+        pos = offset
+        while True:
+            data = f.read(CHUNK_SIZE)
+            if not data:
+                break
+            _send(conn, p.FILE_CHUNK, uid, p.enc_file_chunk(pos, data))
+            th.consume(len(data))
+            pos += len(data)
+            sent += len(data)
+    _send(conn, p.ACK, uid, p.enc_ack(p.FILE_CHUNK, total))  # chot da gui xong
+    return sent
+
+
+def handle_delete(conn, uid, username, payload):
+    fp = _safe_path(username, p.dec_filename(payload))
+    if os.path.isfile(fp):
+        os.remove(fp)
+        _send(conn, p.ACK, uid, p.enc_ack(p.FILE_DELETE, 0))
+    else:
+        _err(conn, uid, p.ERR_NOT_FOUND, "khong thay file")
+    return 0
 
 
 def handle_client(conn, addr):
-    print("Connected by", addr)
+    username, uid = None, 0
     try:
         while True:
-            command = recv_framed(conn).decode("utf-8")
+            opcode, _fuid, payload = p.recv_frame(conn)
             start = time.time()
-
-            parts = command.split(maxsplit=1)
-            cmd = parts[0] if parts else ""
-
             size = 0
             try:
-                if cmd == "LIST":
-                    size = handle_list(conn)
-                elif cmd == "UPLOAD" and len(parts) > 1:
-                    size = handle_upload(conn, parts[1])
-                elif cmd == "DOWNLOAD" and len(parts) > 1:
-                    size = handle_download(conn, parts[1])
-                elif cmd in ("UPLOAD", "DOWNLOAD"):
-                    # Co lenh nhung THIEU ten file (R1.1: bao loi khi thieu tham so)
-                    send_framed(conn, b"ERROR:MISSING_ARG")
+                if opcode == p.LOGIN:
+                    res = handle_login(conn, payload)
+                    if res:
+                        username, uid = res
+                elif opcode == p.LOGOUT:
+                    break
+                elif username is None:
+                    _err(conn, 0, p.ERR_NOT_LOGGED, "can LOGIN truoc")
+                elif opcode == p.FILE_LIST:
+                    size = handle_file_list(conn, uid, username)
+                elif opcode == p.FILE_UPLOAD:
+                    size = handle_upload(conn, uid, username, payload)
+                elif opcode == p.FILE_DOWNLOAD:
+                    size = handle_download(conn, uid, username, payload)
+                elif opcode == p.FILE_DELETE:
+                    size = handle_delete(conn, uid, username, payload)
                 else:
-                    send_framed(conn, b"ERROR:UNKNOWN_COMMAND")
+                    _err(conn, uid, p.ERR_BAD_NAME, "opcode la")
             except ValueError:
-                # safe_join tu choi ten file rong/khong hop le (R1.5)
-                send_framed(conn, b"ERROR:BAD_NAME")
-
-            log_session(addr, command, time.time() - start, size)  # co so byte -> tinh KB/s
+                _err(conn, uid, p.ERR_BAD_NAME, "ten file khong hop le")
+            elapsed = time.time() - start
+            speed = (size / elapsed / 1024) if elapsed > 0 and size else 0
+            _log(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {addr[0]} | user={username} "
+                 f"| op=0x{opcode:02X} | {elapsed:.3f}s | {speed:.1f} KB/s")
     except ConnectionError:
-        # Client dong ket noi giua chung (R1.5) - khong de exception
-        # nay lam sap ca chuong trinh server, chi dong ket noi nay va
-        # quay lai accept() client tiep theo.
-        print(f"{addr} da ngat ket noi")
+        print(f"{addr} ngat ket noi")
     except Exception as e:
-        # Bat MOI loi con lai (vd du lieu gui len khong phai UTF-8) de mot
-        # client loi khong lam sap ca server (R1.5). Van dong ket noi nay
-        # roi quay lai accept() client tiep theo.
-        print(f"Loi khi phuc vu {addr}: {e!r}")
+        print(f"Loi phuc vu {addr}: {e!r}")
     finally:
         conn.close()
+
+
+def _serve_then_release(conn, addr):
+    try:
+        handle_client(conn, addr)
+    finally:
+        _client_slots.release()  # R2.1: giai phong slot khi client roi di
+
+
+def serve_forever(sock):
+    """Vong accept + gioi han so client (dung cho ca main lan test)."""
+    while True:
+        try:
+            conn, addr = sock.accept()
+        except OSError:
+            break  # sock da dong -> dung server
+        if not _client_slots.acquire(blocking=False):
+            # R2.7: vuot MAX_CLIENTS -> tu choi kem ma loi, KHONG crash
+            try:
+                _err(conn, 0, p.ERR_SERVER_FULL, "server day")
+            finally:
+                conn.close()
+            continue
+        threading.Thread(target=_serve_then_release, args=(conn, addr), daemon=True).start()
 
 
 def main():
@@ -111,17 +230,13 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=65000)
     args = parser.parse_args()
-
-    os.makedirs(STORAGE_DIR, exist_ok=True)
-
+    os.makedirs(STORAGE_ROOT, exist_ok=True)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((args.host, args.port))
-        s.listen(1)
-        print(f"Server dang lang nghe {args.host}:{args.port}")
-        while True:  # <- quan trong: quay lai accept() sau moi client (R1.1)
-            conn, addr = s.accept()
-            handle_client(conn, addr)  # Giai doan 1: xu ly tuan tu, 1 client/lan
+        s.listen(16)
+        print(f"[GD2] Server da luong lang nghe {args.host}:{args.port} (toi da {MAX_CLIENTS} client)")
+        serve_forever(s)
 
 
 if __name__ == "__main__":
