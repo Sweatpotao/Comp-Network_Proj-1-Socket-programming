@@ -32,6 +32,7 @@ FILE_DOWNLOAD  = 0x13
 FILE_CHUNK     = 0x14
 FILE_DELETE    = 0x15
 ACK            = 0x20
+FILE_CHECKSUM  = 0x21  # Server -> Client: SHA-256 (hex) de doi chieu toan ven (R1.3)
 ERROR          = 0xFF
 
 # --- Ma loi (2 byte dau cua payload ERROR) ---
@@ -162,3 +163,12 @@ def enc_error(code: int, message: str = "") -> bytes:
 def dec_error(payload: bytes):
     (code,) = struct.unpack("!H", payload[:2])
     return code, payload[2:].decode("utf-8")
+
+
+def enc_checksum(hex_sha: str) -> bytes:
+    """FILE_CHECKSUM: payload = chuoi hex SHA-256 (64 ky tu) cua ca file."""
+    return hex_sha.encode("utf-8")
+
+
+def dec_checksum(payload: bytes) -> str:
+    return payload.decode("utf-8")

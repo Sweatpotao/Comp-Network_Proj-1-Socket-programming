@@ -71,6 +71,7 @@ class ServerHarness(unittest.TestCase):
             s.sendall(p.pack_frame(p.FILE_CHUNK, uid, p.enc_file_chunk(pos, chunk)))
             pos += len(chunk)
         op, _u, pl = p.recv_frame(s)  # ACK cuoi
+        p.recv_frame(s)  # FILE_CHECKSUM (tieu thu de khung khong lech)
         return p.dec_ack(pl)[1]  # next_offset == total
 
     def _download(self, s, uid, name):
@@ -87,6 +88,7 @@ class ServerHarness(unittest.TestCase):
                 buf[off:off + len(d)] = d
             else:  # ACK cuoi
                 break
+        p.recv_frame(s)  # FILE_CHECKSUM (tieu thu)
         return bytes(buf)
 
     def _list(self, s, uid):
@@ -176,6 +178,7 @@ class TestServer2(ServerHarness):
             s2.sendall(p.pack_frame(p.FILE_CHUNK, uid2, p.enc_file_chunk(pos, chunk)))
             pos += len(chunk)
         p.recv_frame(s2)             # ACK cuoi
+        p.recv_frame(s2)             # FILE_CHECKSUM
         got = self._download(s2, uid2, "big.bin")
         self.assertEqual(_sha(got), _sha(data))
         s2.close()
@@ -191,11 +194,30 @@ class TestServer2(ServerHarness):
         s = self._conn()
         uid = cli.cmd_login(s, "nguoiC")
         self.assertIsNotNone(uid)
-        cli.cmd_upload(s, uid, src, 0)
-        cli.cmd_download(s, uid, "src.bin", 0)
+        self.assertTrue(cli.cmd_upload(s, uid, src, 0))       # checksum khop
+        self.assertTrue(cli.cmd_download(s, uid, "src.bin", 0))
         with open(os.path.join(cli.DOWNLOAD_DIR, "src.bin"), "rb") as f:
             got = f.read()
         self.assertEqual(_sha(got), _sha(data))
+        s.close()
+
+    def test_canh_bao_checksum_lech(self):
+        # R1.3: checksum khong khop -> client tra ve False (co canh bao)
+        from client import client as cli
+        cli.DOWNLOAD_DIR = os.path.join(self.tmp, "cli_dl2")
+        src = os.path.join(self.tmp, "s2.bin")
+        with open(src, "wb") as f:
+            f.write(os.urandom(50_000))
+        s = self._conn()
+        uid = cli.cmd_login(s, "userX")
+        self.assertTrue(cli.cmd_upload(s, uid, src, 0))
+        real = cli.compute_checksum
+        cli.compute_checksum = lambda *a, **k: "0" * 64   # mo phong file hong
+        try:
+            ok = cli.cmd_download(s, uid, "s2.bin", 0)
+        finally:
+            cli.compute_checksum = real
+        self.assertFalse(ok)   # phai canh bao lech
         s.close()
 
 

@@ -39,6 +39,7 @@ server và client (một nguồn sự thật duy nhất).
 | `FILE_CHUNK` | `0x14` | Client ↔ Server | `offset(8) + data` |
 | `FILE_DELETE` | `0x15` | Client → Server | `name` (UTF-8) |
 | `ACK` | `0x20` | Server → Client | `acked_opcode(2) + next_offset(8)` |
+| `FILE_CHECKSUM` | `0x21` | Server → Client | SHA-256 (chuỗi hex 64 byte) của cả file — để đối chiếu toàn vẹn (R1.3) |
 | `ERROR` | `0xFF` | Server → Client | `code(2) + message` (UTF-8) |
 
 ## 3. Mã lỗi (2 byte đầu của payload `ERROR`)

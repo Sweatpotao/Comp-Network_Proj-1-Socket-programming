@@ -16,6 +16,7 @@ import sys
 
 from common import proto2 as p
 from common.throttle import Throttle
+from common.fileops import compute_checksum  # tai dung ham bam GD1 (R1.3)
 
 CHUNK_SIZE = 65536
 DOWNLOAD_DIR = "downloads"
@@ -74,8 +75,15 @@ def cmd_upload(sock, uid, filepath, limit=0):
             pos += len(data)
             th.consume(len(data))   # R2.6
             _progress(pos, total, "Upload")
-    op, _u, pl = p.recv_frame(sock)  # ACK cuoi
-    print("Upload xong, server da nhan du." if p.dec_ack(pl)[1] == total else "Upload thieu byte?!")
+    p.recv_frame(sock)  # ACK cuoi (server da nhan du)
+    _op, _u, pl = p.recv_frame(sock)  # FILE_CHECKSUM tu server (R1.3)
+    server_sum = p.dec_checksum(pl)
+    local_sum = compute_checksum(filepath)  # SHA-256 ca file goc
+    if server_sum == local_sum:
+        print("Upload xong, checksum KHOP.")
+        return True
+    print("CANH BAO: checksum KHONG khop - file co the hong khi truyen!")
+    return False
 
 
 def cmd_download(sock, uid, name, limit=0):
@@ -106,7 +114,14 @@ def cmd_download(sock, uid, name, limit=0):
                 _progress(done, total, "Download")
             else:  # ACK cuoi -> xong
                 break
-    print(f"Download xong: {local}")
+    _op, _u, pl = p.recv_frame(sock)  # FILE_CHECKSUM tu server (R1.3)
+    server_sum = p.dec_checksum(pl)
+    local_sum = compute_checksum(local)  # SHA-256 file vua tai ve
+    if server_sum == local_sum:
+        print(f"Download xong: {local} (checksum KHOP).")
+        return True
+    print(f"Download xong: {local} - CANH BAO: checksum KHONG khop!")
+    return False
 
 
 def cmd_delete(sock, uid, name):

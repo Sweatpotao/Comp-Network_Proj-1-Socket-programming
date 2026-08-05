@@ -19,6 +19,7 @@ import time
 
 from common import proto2 as p
 from common.throttle import Throttle
+from common.fileops import compute_checksum  # tai dung ham bam GD1 (R1.3)
 
 STORAGE_ROOT = "storage"
 LOG_FILE = os.path.join("docs", "server.log")
@@ -123,6 +124,7 @@ def handle_upload(conn, uid, username, payload):
                 received = max(received, offset + len(data))
         os.replace(part, final)  # du byte -> doi ten thanh file that (chot resume)
     _send(conn, p.ACK, uid, p.enc_ack(p.FILE_CHUNK, total_size))  # next_offset==total => xong
+    _send(conn, p.FILE_CHECKSUM, uid, p.enc_checksum(compute_checksum(final)))  # R1.3
     return total_size - have
 
 
@@ -148,6 +150,7 @@ def handle_download(conn, uid, username, payload):
             pos += len(data)
             sent += len(data)
     _send(conn, p.ACK, uid, p.enc_ack(p.FILE_CHUNK, total))  # chot da gui xong
+    _send(conn, p.FILE_CHECKSUM, uid, p.enc_checksum(compute_checksum(fp)))  # R1.3
     return sent
 
 
